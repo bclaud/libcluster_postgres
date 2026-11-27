@@ -19,7 +19,7 @@ by adding `libcluster_postgres` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:libcluster_postgres, "~> 0.2"}
+    {:libcluster_postgres, "~> 0.3"}
   ]
 end
 ```
@@ -47,11 +47,14 @@ config :libcluster,
           ssl_opts: nil,
           # optional, please refer to the Postgrex docs
           socket_options: nil,
-          # optional, defaults to node cookie
-          # must be a valid postgres identifier (alphanumeric and underscores only) with valid length
+          # required; never derive it from the cookie (see Security)
           channel_name: "cluster",
           # optional, heartbeat interval in ms. defaults to 5s
-          heartbeat_interval: 10_000
+          heartbeat_interval: 10_000,
+          # optional, longest wait between attempts to a failing peer. defaults to 5min
+          max_backoff: 300_000,
+          # optional, how often ignored heartbeats are summarised in the logs. defaults to 1min
+          invalid_log_interval: 60_000
       ],
     ]
   ]
@@ -85,7 +88,7 @@ defmodule MyApp.Application do
   def start(_type, _args) do    
     topology = [
       strategy: LibclusterPostgres.Strategy,
-      config: MyApp.Repo.config()
+      config: Keyword.put(MyApp.Repo.config(), :channel_name, "my_app_cluster")
     ]
 
     children = [
@@ -98,6 +101,35 @@ defmodule MyApp.Application do
   end
 end
 ```
+
+## Security
+
+`NOTIFY` needs no privilege beyond logging in, so any role that can connect to the
+database can publish on the channel. Heartbeats are therefore signed with an
+HMAC-SHA256 keyed on the Erlang cookie (`node|signature`), and only a payload with a
+valid signature becomes an atom and a connection attempt. Unsigned or forged
+payloads are dropped and summarised in the logs at most once per
+`invalid_log_interval`. Without this, any database role could exhaust the atom
+table (crashing every node) or make nodes dial arbitrary addresses.
+
+The channel name shows up in `pg_stat_activity`, Postgres logs and query monitoring
+tools. Earlier versions defaulted it to the cookie, which exposed the one secret
+that grants full access to every node; it is now required.
+
+## Resilience
+
+Both Postgres connections connect asynchronously and reconnect on their own, so an
+unreachable or blackholed database no longer crash-loops the strategy past its
+supervisor's restart limit (taking the application down with it). Connection
+attempts to peers run outside the strategy process, and a failing peer is logged
+once and retried with exponential backoff.
+
+## Upgrading from 0.2
+
+- `channel_name` is required.
+- Heartbeats are signed: 0.3 nodes ignore 0.2 heartbeats, and 0.2 nodes fail to
+  connect to the names in 0.3 heartbeats. Nodes already connected stay connected,
+  so a rolling deploy works, but new nodes only discover peers running 0.3.
 
 ### Why do we need a distributed Erlang Cluster?
 
